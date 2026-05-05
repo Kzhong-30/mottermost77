@@ -1,0 +1,230 @@
+name: Fuzz Tests
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+    paths:
+      - "server/public/model/**"
+      - "server/channels/app/**"
+      - ".github/workflows/fuzz-tests.yml"
+  schedule:
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      fuzz_time:
+        description: 'Fuzz test duration (e.g., 30s, 5m, 1h)'
+        required: false
+        default: '5m'
+        type: string
+
+env:
+  FUZZ_TIME: ${{ inputs.fuzz_time || '5m' }}
+  GO_VERSION: '1.23'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Prepare Fuzz Tests
+    runs-on: ubuntu-22.04
+    outputs:
+      fuzz_targets: ${{ steps.list-targets.outputs.fuzz_targets }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Setup Go
+        uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef3 # v5.0.2
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+
+      - name: List fuzz targets
+        id: list-targets
+        working-directory: server
+        run: |
+          go work init
+          go work use .
+          go work use ./public
+
+          FUZZ_TARGETS=$(go test -list='^Fuzz' ./public/model/... 2>/dev/null | grep '^Fuzz' | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "fuzz_targets=${FUZZ_TARGETS}" >> "${GITHUB_OUTPUT}"
+          echo "Found fuzz targets: ${FUZZ_TARGETS}"
+
+  fuzz-test:
+    name: Fuzz ${{ matrix.target }}
+    needs: prepare
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.prepare.outputs.fuzz_targets) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef3 # v5.0.2
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: true
+          cache-dependency-path: server/go.sum
+
+      - name: Cache fuzz corpus
+        uses: actions/cache@0c45773b623bea8c8e75f6c82b208c3cf94ea4f9 # v4.0.2
+        with:
+          path: server/testdata/fuzz/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.sha }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+            fuzz-corpus-
+
+      - name: Create corpus directory
+        run: mkdir -p server/testdata/fuzz/${{ matrix.target }}
+
+      - name: Setup Go workspace
+        working-directory: server
+        run: |
+          go work init
+          go work use .
+          go work use ./public
+
+      - name: Run fuzz test
+        id: fuzz
+        working-directory: server
+        run: |
+          echo "Running fuzz test: ${{ matrix.target }} for ${FUZZ_TIME}"
+          echo "============================================================"
+          
+          if ! go test -v -run='^$' -fuzz='^${{ matrix.target }}$' -fuzztime="${FUZZ_TIME}" ./public/model/...; then
+            echo "Fuzz test failed or found a crash!"
+            echo "fuzz_status=failed" >> "${GITHUB_OUTPUT}"
+            exit 1
+          fi
+          
+          echo "fuzz_status=passed" >> "${GITHUB_OUTPUT}"
+          echo "Fuzz test completed successfully"
+
+      - name: Archive fuzz artifacts
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: fuzz-${{ matrix.target }}-${{ github.sha }}
+          path: |
+            server/testdata/fuzz/
+            server/**/crashers/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Check for crashes
+        if: failure()
+        run: |
+          echo "## Fuzz Test Failure Summary" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "Target: \`${{ matrix.target }}\`" >> "${GITHUB_STEP_SUMMARY}"
+          echo "Status: FAILED - Potential bug found!" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "Please check the artifacts for crash details." >> "${GITHUB_STEP_SUMMARY}"
+
+  fuzz-regression:
+    name: Fuzz Regression Check
+    needs: prepare
+    runs-on: ubuntu-22.04
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: pr-branch
+          fetch-depth: 0
+
+      - name: Checkout base branch
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.base_ref }}
+          path: base-branch
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef3 # v5.0.2
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+
+      - name: Setup Go workspaces
+        run: |
+          cd pr-branch/server && go work init && go work use . && go work use ./public
+          cd ../../base-branch/server && go work init && go work use . && go work use ./public
+
+      - name: Run quick fuzz regression test
+        id: regression
+        run: |
+          echo "Running fuzz regression test (PR vs Base)..."
+          echo "============================================================"
+          
+          FUZZ_TARGETS=(${{ join(fromJson(needs.prepare.outputs.fuzz_targets), ' ') }})
+          ALL_PASSED=true
+          
+          for TARGET in "${FUZZ_TARGETS[@]}"; do
+            if [ -z "$TARGET" ]; then
+              continue
+            fi
+            
+            echo ""
+            echo "Testing: $TARGET"
+            echo "------------------------------------------------------------"
+            
+            echo "Testing PR branch..."
+            cd pr-branch/server
+            if ! go test -v -run='^$' -fuzz="^${TARGET}$" -fuzztime=30s ./public/model/... 2>&1; then
+              echo "FAIL: $TARGET on PR branch"
+              ALL_PASSED=false
+            else
+              echo "PASS: $TARGET on PR branch"
+            fi
+            
+            echo ""
+            echo "Testing base branch (${{ github.base_ref }})..."
+            cd ../../base-branch/server
+            if ! go test -v -run='^$' -fuzz="^${TARGET}$" -fuzztime=30s ./public/model/... 2>&1; then
+              echo "FAIL: $TARGET on base branch"
+            else
+              echo "PASS: $TARGET on base branch"
+            fi
+          done
+          
+          cd ../../
+          
+          if [ "$ALL_PASSED" = "false" ]; then
+            echo "regression_status=failed" >> "${GITHUB_OUTPUT}"
+            exit 1
+          fi
+          
+          echo "regression_status=passed" >> "${GITHUB_OUTPUT}"
+
+  fuzz-summary:
+    name: Fuzz Test Summary
+    needs: [fuzz-test, fuzz-regression]
+    runs-on: ubuntu-22.04
+    if: always()
+    steps:
+      - name: Generate summary
+        run: |
+          echo "## Fuzz Test Summary" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| Test Type | Status |" >> "${GITHUB_STEP_SUMMARY}"
+          echo "|-----------|--------|" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| Fuzz Tests | ${{ needs.fuzz-test.result }} |" >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "| Regression Check | ${{ needs.fuzz-regression.result }} |" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "Fuzz duration: \`${{ env.FUZZ_TIME }}\`" >> "${GITHUB_STEP_SUMMARY}"

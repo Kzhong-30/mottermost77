@@ -151,6 +151,9 @@ func runIndexFn(rctx request.CTX, engine searchengine.SearchEngineInterface, ind
 	} else {
 		go (func(engineCopy searchengine.SearchEngineInterface) {
 			indexFn(engineCopy)
+			if err := engineCopy.RefreshIndexes(rctx); err != nil {
+				rctx.Logger().Error("Encountered error refresh the indexes", mlog.Err(err))
+			}
 		})(engine)
 	}
 }

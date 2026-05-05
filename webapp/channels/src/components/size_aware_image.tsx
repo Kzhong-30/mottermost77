@@ -250,6 +250,7 @@ export class SizeAwareImage extends React.PureComponent<Props, State> {
                 onError={this.handleError}
                 onLoad={this.handleLoad}
                 style={conditionalSVGStyleAttribute}
+                loading='lazy'
             />
         );
 
@@ -412,23 +413,30 @@ export class SizeAwareImage extends React.PureComponent<Props, State> {
             const ratio = (dimensions?.height ?? 0) > MAX_IMAGE_HEIGHT ? MAX_IMAGE_HEIGHT / (dimensions?.height ?? 1) : 1;
             const height = (dimensions?.height ?? 0) * ratio;
             const width = (dimensions?.width ?? 0) * ratio;
+            const aspectRatio = `${width} / ${height}`;
 
-            // Don't show mini preview (blurred thumbnail) if the file is rejected
             const miniPreview = this.props.isFileRejected ? null : getFileMiniPreviewUrl(fileInfo);
 
             if (miniPreview) {
                 fallback = (
                     <div
                         className={`image-loading__container ${this.props.className}`}
-                        style={{maxWidth: dimensions?.width}}
+                        style={{
+                            maxWidth: dimensions?.width,
+                            aspectRatio,
+                            width: '100%',
+                        }}
                     >
                         <img
                             aria-label={ariaLabelImage}
                             className={this.props.className}
                             src={miniPreview}
                             tabIndex={0}
-                            height={height}
-                            width={width}
+                            style={{
+                                width: '100%',
+                                height: '100%',
+                                objectFit: 'contain',
+                            }}
                         />
                     </div>
                 );
@@ -436,13 +444,21 @@ export class SizeAwareImage extends React.PureComponent<Props, State> {
                 fallback = (
                     <div
                         className={`image-loading__container ${this.props.className}`}
-                        style={{maxWidth: width}}
+                        style={{
+                            maxWidth: width,
+                            aspectRatio,
+                            width: '100%',
+                        }}
                     >
                         {this.renderImageLoaderIfNeeded()}
                         <svg
                             xmlns='http://www.w3.org/2000/svg'
                             viewBox={`0 0 ${width} ${height}`}
-                            style={{maxHeight: height, maxWidth: width, verticalAlign: 'middle'}}
+                            style={{
+                                width: '100%',
+                                height: '100%',
+                                objectFit: 'contain',
+                            }}
                         />
                     </div>
                 );
@@ -451,12 +467,28 @@ export class SizeAwareImage extends React.PureComponent<Props, State> {
 
         const shouldShowImg = !this.dimensionsAvailable(dimensions) || this.state.loaded;
 
+        let imageContainerStyle: React.CSSProperties = {
+            display: shouldShowImg ? 'inline-block' : 'none',
+        };
+
+        if (this.dimensionsAvailable(dimensions)) {
+            const ratio = (dimensions?.height ?? 0) > MAX_IMAGE_HEIGHT ? MAX_IMAGE_HEIGHT / (dimensions?.height ?? 1) : 1;
+            const height = (dimensions?.height ?? 0) * ratio;
+            const width = (dimensions?.width ?? 0) * ratio;
+            imageContainerStyle = {
+                ...imageContainerStyle,
+                aspectRatio: `${width} / ${height}`,
+                width: '100%',
+                maxWidth: width,
+            };
+        }
+
         return (
             <>
                 {fallback}
                 <div
                     className='file-preview__button'
-                    style={{display: shouldShowImg ? 'inline-block' : 'none'}}
+                    style={imageContainerStyle}
                 >
                     {this.renderImageWithContainerIfNeeded()}
                 </div>

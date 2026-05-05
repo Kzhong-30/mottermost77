@@ -998,6 +998,9 @@ func (es *ElasticsearchInterfaceImpl) deletePost(indexName, postID string) *mode
 		if err != nil {
 			return model.NewAppError("Elasticsearch.DeletePost", model.NoTranslation, nil, "", http.StatusInternalServerError).Wrap(err)
 		}
+		if err := es.bulkProcessor.Flush(); err != nil {
+			return model.NewAppError("Elasticsearch.DeletePost", model.NoTranslation, nil, "", http.StatusInternalServerError).Wrap(err)
+		}
 	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*es.Platform.Config().ElasticsearchSettings.RequestTimeoutSeconds)*time.Second)
 		defer cancel()

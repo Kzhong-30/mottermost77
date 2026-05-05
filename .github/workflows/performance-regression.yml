@@ -1,0 +1,584 @@
+name: Performance Regression Detection
+
+on:
+  push:
+    branches:
+      - master
+      - main
+      - release-*
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "server/public/model/**"
+      - "server/channels/app/**"
+      - "server/channels/app/platform/**"
+      - ".github/workflows/performance-regression.yml"
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: 'Base reference to compare against (e.g., master)'
+        required: false
+        default: 'master'
+      bench_time:
+        description: 'Benchmark duration (e.g., 1s, 5s, 30s)'
+        required: false
+        default: '5s'
+      regression_threshold:
+        description: 'Regression threshold percentage (e.g., 10 for 10%)'
+        required: false
+        default: '10'
+        type: number
+      run_e2e:
+        description: 'Run end-to-end benchmarks (requires PostgreSQL)'
+        required: false
+        default: 'false'
+        type: boolean
+
+env:
+  GO_VERSION: '1.23'
+  BENCH_TIME: ${{ inputs.bench_time || '5s' }}
+  REGRESSION_THRESHOLD: ${{ inputs.regression_threshold || 10 }}
+  RUN_E2E: ${{ inputs.run_e2e || false }}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Prepare Performance Test
+    runs-on: ubuntu-22.04
+    outputs:
+      base_ref: ${{ steps.determine-refs.outputs.base_ref }}
+      head_ref: ${{ steps.determine-refs.outputs.head_ref }}
+      is_pr: ${{ steps.determine-refs.outputs.is_pr }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Determine base and head refs
+        id: determine-refs
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_REF="${{ github.base_ref }}"
+            HEAD_REF="${{ github.head_ref }}"
+            IS_PR="true"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            BASE_REF="${{ github.event.before }}"
+            HEAD_REF="${{ github.event.after }}"
+            IS_PR="false"
+          else
+            BASE_REF="${{ inputs.base_ref || 'master' }}"
+            HEAD_REF="HEAD"
+            IS_PR="false"
+          fi
+          
+          echo "base_ref=${BASE_REF}" >> "${GITHUB_OUTPUT}"
+          echo "head_ref=${HEAD_REF}" >> "${GITHUB_OUTPUT}"
+          echo "is_pr=${IS_PR}" >> "${GITHUB_OUTPUT}"
+          
+          echo "Base ref: ${BASE_REF}"
+          echo "Head ref: ${HEAD_REF}"
+          echo "Is PR: ${IS_PR}"
+
+  bench-unit-base:
+    name: Benchmark Unit - Base
+    needs: prepare
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout base ref
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.prepare.outputs.base_ref }}
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef3 # v5.0.2
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: true
+          cache-dependency-path: server/go.sum
+
+      - name: Setup Go workspace
+        working-directory: server
+        run: |
+          go work init
+          go work use .
+          go work use ./public
+
+      - name: Run unit benchmarks (base)
+        working-directory: server
+        id: bench
+        run: |
+          echo "Running unit benchmarks on base ref: ${{ needs.prepare.outputs.base_ref }}"
+          echo "Benchmark time: ${BENCH_TIME}"
+          echo "============================================================"
+          
+          OUTPUT_FILE="bench-unit-base.txt"
+          
+          go test -v -run='^$' -bench='^Benchmark(WebSocketEvent|Post|Message)' -benchtime="${BENCH_TIME}" -benchmem ./public/model/... 2>&1 | tee ${OUTPUT_FILE}
+          
+          echo "output_file=${OUTPUT_FILE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload benchmark results (base)
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: bench-unit-base-${{ needs.prepare.outputs.base_ref }}
+          path: server/bench-unit-base.txt
+          retention-days: 14
+
+  bench-unit-head:
+    name: Benchmark Unit - Head
+    needs: prepare
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout head ref
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef3 # v5.0.2
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: true
+          cache-dependency-path: server/go.sum
+
+      - name: Setup Go workspace
+        working-directory: server
+        run: |
+          go work init
+          go work use .
+          go work use ./public
+
+      - name: Run unit benchmarks (head)
+        working-directory: server
+        id: bench
+        run: |
+          echo "Running unit benchmarks on head ref: ${{ github.sha }}"
+          echo "Benchmark time: ${BENCH_TIME}"
+          echo "============================================================"
+          
+          OUTPUT_FILE="bench-unit-head.txt"
+          
+          go test -v -run='^$' -bench='^Benchmark(WebSocketEvent|Post|Message)' -benchtime="${BENCH_TIME}" -benchmem ./public/model/... 2>&1 | tee ${OUTPUT_FILE}
+          
+          echo "output_file=${OUTPUT_FILE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload benchmark results (head)
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: bench-unit-head-${{ github.sha }}
+          path: server/bench-unit-head.txt
+          retention-days: 14
+
+  bench-e2e-base:
+    name: Benchmark E2E - Base
+    needs: prepare
+    runs-on: ubuntu-22.04
+    if: ${{ env.RUN_E2E == 'true' }}
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: mmuser
+          POSTGRES_PASSWORD: mostest
+          POSTGRES_DB: mattermost_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - name: Checkout base ref
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.prepare.outputs.base_ref }}
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef3 # v5.0.2
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: true
+          cache-dependency-path: server/go.sum
+
+      - name: Wait for PostgreSQL
+        run: |
+          for i in {1..30}; do
+            if pg_isready -h localhost -p 5432; then
+              echo "PostgreSQL is ready"
+              exit 0
+            fi
+            echo "Waiting for PostgreSQL... ($i/30)"
+            sleep 1
+          done
+          echo "PostgreSQL did not become ready in time"
+          exit 1
+
+      - name: Setup Go workspace
+        working-directory: server
+        run: |
+          go work init
+          go work use .
+          go work use ./public
+
+      - name: Run E2E benchmarks (base)
+        working-directory: server
+        id: bench
+        env:
+          MM_SQLSETTINGS_DRIVERNAME: postgres
+          MM_SQLSETTINGS_DATASOURCE: postgres://mmuser:mostest@localhost:5432/mattermost_test?sslmode=disable&connect_timeout=10
+        run: |
+          echo "Running E2E benchmarks on base ref: ${{ needs.prepare.outputs.base_ref }}"
+          echo "Benchmark time: ${BENCH_TIME}"
+          echo "============================================================"
+          
+          OUTPUT_FILE="bench-e2e-base.txt"
+          
+          go test -v -tags=bench_e2e -run='^$' -bench='^BenchmarkMessageSendLatency' -benchtime="${BENCH_TIME}" -benchmem ./channels/app/... 2>&1 | tee ${OUTPUT_FILE}
+          
+          echo "output_file=${OUTPUT_FILE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload E2E benchmark results (base)
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: bench-e2e-base-${{ needs.prepare.outputs.base_ref }}
+          path: server/bench-e2e-base.txt
+          retention-days: 14
+
+  bench-e2e-head:
+    name: Benchmark E2E - Head
+    needs: prepare
+    runs-on: ubuntu-22.04
+    if: ${{ env.RUN_E2E == 'true' }}
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: mmuser
+          POSTGRES_PASSWORD: mostest
+          POSTGRES_DB: mattermost_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - name: Checkout head ref
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef3 # v5.0.2
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: true
+          cache-dependency-path: server/go.sum
+
+      - name: Wait for PostgreSQL
+        run: |
+          for i in {1..30}; do
+            if pg_isready -h localhost -p 5432; then
+              echo "PostgreSQL is ready"
+              exit 0
+            fi
+            echo "Waiting for PostgreSQL... ($i/30)"
+            sleep 1
+          done
+          echo "PostgreSQL did not become ready in time"
+          exit 1
+
+      - name: Setup Go workspace
+        working-directory: server
+        run: |
+          go work init
+          go work use .
+          go work use ./public
+
+      - name: Run E2E benchmarks (head)
+        working-directory: server
+        id: bench
+        env:
+          MM_SQLSETTINGS_DRIVERNAME: postgres
+          MM_SQLSETTINGS_DATASOURCE: postgres://mmuser:mostest@localhost:5432/mattermost_test?sslmode=disable&connect_timeout=10
+        run: |
+          echo "Running E2E benchmarks on head ref: ${{ github.sha }}"
+          echo "Benchmark time: ${BENCH_TIME}"
+          echo "============================================================"
+          
+          OUTPUT_FILE="bench-e2e-head.txt"
+          
+          go test -v -tags=bench_e2e -run='^$' -bench='^BenchmarkMessageSendLatency' -benchtime="${BENCH_TIME}" -benchmem ./channels/app/... 2>&1 | tee ${OUTPUT_FILE}
+          
+          echo "output_file=${OUTPUT_FILE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload E2E benchmark results (head)
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: bench-e2e-head-${{ github.sha }}
+          path: server/bench-e2e-head.txt
+          retention-days: 14
+
+  compare-unit-benchmarks:
+    name: Compare Unit Benchmarks
+    needs: [prepare, bench-unit-base, bench-unit-head]
+    runs-on: ubuntu-22.04
+    outputs:
+      regression_detected: ${{ steps.compare.outputs.regression_detected }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Download base benchmarks
+        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: bench-unit-base-${{ needs.prepare.outputs.base_ref }}
+          path: bench-base
+
+      - name: Download head benchmarks
+        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: bench-unit-head-${{ github.sha }}
+          path: bench-head
+
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@latest
+
+      - name: Compare benchmarks
+        id: compare
+        run: |
+          BASE_FILE="bench-base/bench-unit-base.txt"
+          HEAD_FILE="bench-head/bench-unit-head.txt"
+          THRESHOLD=${REGRESSION_THRESHOLD}
+          
+          echo "=== Unit Benchmark Comparison ==="
+          echo ""
+          
+          echo "=== Base Benchmarks ==="
+          cat "${BASE_FILE}"
+          echo ""
+          echo "=== Head Benchmarks ==="
+          cat "${HEAD_FILE}"
+          echo ""
+          
+          echo "=== Benchstat Output ==="
+          BENCHSTAT_OUTPUT=$(benchstat -alpha=0.05 "${BASE_FILE}" "${HEAD_FILE}" 2>&1 || true)
+          echo "${BENCHSTAT_OUTPUT}"
+          echo ""
+          
+          REGRESSION_DETECTED=false
+          
+          while IFS= read -r line; do
+            if [[ "${line}" =~ \+([0-9]+\.?[0-9]*)% ]]; then
+              CHANGE="${BASH_REMATCH[1]}"
+              if (( $(awk "BEGIN {print (${CHANGE} > ${THRESHOLD}) ? 1 : 0}") )); then
+                REGRESSION_DETECTED=true
+                echo "WARNING: Regression detected (+${CHANGE}%) in line: ${line}"
+              fi
+            fi
+          done < <(echo "${BENCHSTAT_OUTPUT}")
+          
+          echo "regression_detected=${REGRESSION_DETECTED}" >> "${GITHUB_OUTPUT}"
+          
+          echo ""
+          if [ "${REGRESSION_DETECTED}" = "true" ]; then
+            echo "## :warning: UNIT BENCHMARK REGRESSION DETECTED!"
+          else
+            echo "## :white_check_mark: No significant unit benchmark regression detected"
+          fi
+        env:
+          THRESHOLD: ${{ env.REGRESSION_THRESHOLD }}
+
+  compare-e2e-benchmarks:
+    name: Compare E2E Benchmarks
+    needs: [prepare, bench-e2e-base, bench-e2e-head]
+    runs-on: ubuntu-22.04
+    if: ${{ env.RUN_E2E == 'true' }}
+    outputs:
+      regression_detected: ${{ steps.compare.outputs.regression_detected }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Download base benchmarks
+        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: bench-e2e-base-${{ needs.prepare.outputs.base_ref }}
+          path: bench-base
+
+      - name: Download head benchmarks
+        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: bench-e2e-head-${{ github.sha }}
+          path: bench-head
+
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@latest
+
+      - name: Compare benchmarks
+        id: compare
+        run: |
+          BASE_FILE="bench-base/bench-e2e-base.txt"
+          HEAD_FILE="bench-head/bench-e2e-head.txt"
+          THRESHOLD=${REGRESSION_THRESHOLD}
+          
+          echo "=== E2E Benchmark Comparison ==="
+          echo ""
+          
+          echo "=== Base Benchmarks ==="
+          cat "${BASE_FILE}"
+          echo ""
+          echo "=== Head Benchmarks ==="
+          cat "${HEAD_FILE}"
+          echo ""
+          
+          echo "=== Benchstat Output ==="
+          BENCHSTAT_OUTPUT=$(benchstat -alpha=0.05 "${BASE_FILE}" "${HEAD_FILE}" 2>&1 || true)
+          echo "${BENCHSTAT_OUTPUT}"
+          echo ""
+          
+          REGRESSION_DETECTED=false
+          
+          while IFS= read -r line; do
+            if [[ "${line}" =~ \+([0-9]+\.?[0-9]*)% ]]; then
+              CHANGE="${BASH_REMATCH[1]}"
+              if (( $(awk "BEGIN {print (${CHANGE} > ${THRESHOLD}) ? 1 : 0}") )); then
+                REGRESSION_DETECTED=true
+                echo "WARNING: Regression detected (+${CHANGE}%) in line: ${line}"
+              fi
+            fi
+          done < <(echo "${BENCHSTAT_OUTPUT}")
+          
+          echo "regression_detected=${REGRESSION_DETECTED}" >> "${GITHUB_OUTPUT}"
+          
+          echo ""
+          if [ "${REGRESSION_DETECTED}" = "true" ]; then
+            echo "## :warning: E2E BENCHMARK REGRESSION DETECTED!"
+          else
+            echo "## :white_check_mark: No significant E2E benchmark regression detected"
+          fi
+        env:
+          THRESHOLD: ${{ env.REGRESSION_THRESHOLD }}
+
+  check-regression:
+    name: Check Regression Status
+    needs: [prepare, compare-unit-benchmarks, compare-e2e-benchmarks]
+    runs-on: ubuntu-22.04
+    if: always() && needs.prepare.outputs.is_pr == 'true'
+    steps:
+      - name: Evaluate regression status
+        run: |
+          UNIT_REGRESSION="${{ needs.compare-unit-benchmarks.outputs.regression_detected }}"
+          E2E_REGRESSION="${{ needs.compare-e2e-benchmarks.outputs.regression_detected }}"
+          
+          if [ "${UNIT_REGRESSION}" = "true" ] || [ "${E2E_REGRESSION}" = "true" ]; then
+            echo "## :stop_sign: PERFORMANCE REGRESSION BLOCKING MERGE"
+            echo ""
+            echo "A performance regression greater than ${{ env.REGRESSION_THRESHOLD }}% has been detected."
+            echo ""
+            
+            if [ "${UNIT_REGRESSION}" = "true" ]; then
+              echo "- :warning: Unit-level benchmarks show regression"
+            else
+              echo "- :white_check_mark: Unit-level benchmarks pass"
+            fi
+            
+            if [ "${E2E_REGRESSION}" = "true" ]; then
+              echo "- :warning: End-to-end benchmarks show regression"
+            elif [ "${{ env.RUN_E2E }}" = "true" ]; then
+              echo "- :white_check_mark: End-to-end benchmarks pass"
+            else
+              echo "- :information_source: End-to-end benchmarks were not run (set run_e2e=true to enable)"
+            fi
+            
+            echo ""
+            echo "### Required Action:"
+            echo "- Review the benchmark comparison above"
+            echo "- Identify the cause of the regression"
+            echo "- Optimize the code to resolve the performance issue"
+            echo "- Re-run the performance tests"
+            echo ""
+            exit 1
+          else
+            echo "## :white_check_mark: Performance Check Passed"
+            echo ""
+            echo "- :white_check_mark: Unit-level benchmarks: No significant regression"
+            
+            if [ "${{ env.RUN_E2E }}" = "true" ]; then
+              echo "- :white_check_mark: End-to-end benchmarks: No significant regression"
+            else
+              echo "- :information_source: End-to-end benchmarks were not run (set run_e2e=true to enable)"
+            fi
+          fi
+
+  save-baseline:
+    name: Save Baseline Benchmarks
+    needs: [bench-unit-head, bench-e2e-head]
+    runs-on: ubuntu-22.04
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release-'))
+    steps:
+      - name: Download unit benchmarks
+        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: bench-unit-head-${{ github.sha }}
+          path: benchmarks/unit
+
+      - name: Download E2E benchmarks (if available)
+        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        if: ${{ env.RUN_E2E == 'true' }}
+        with:
+          name: bench-e2e-head-${{ github.sha }}
+          path: benchmarks/e2e
+        continue-on-error: true
+
+      - name: Cache baseline benchmarks
+        uses: actions/cache/save@0c45773b623bea8c8e75f6c82b208c3cf94ea4f9 # v4.0.2
+        with:
+          key: bench-baseline-${{ github.sha }}
+          path: benchmarks/
+          restore-keys: |
+            bench-baseline-
+
+  summary:
+    name: Final Summary
+    needs: [prepare, bench-unit-base, bench-unit-head, compare-unit-benchmarks, check-regression]
+    runs-on: ubuntu-22.04
+    if: always()
+    steps:
+      - name: Generate final summary
+        run: |
+          echo "## Performance Test Summary" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| Test Type | Status |" >> "${GITHUB_STEP_SUMMARY}"
+          echo "|-----------|--------|" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| Unit Benchmarks | ${{ needs.bench-unit-base.result }} (base) / ${{ needs.bench-unit-head.result }} (head) |" >> "${GITHUB_STEP_SUMMARY}"
+          
+          if [ "${{ env.RUN_E2E }}" = "true" ]; then
+            echo "| E2E Benchmarks | ${{ needs.bench-e2e-base.result || 'N/A' }} (base) / ${{ needs.bench-e2e-head.result || 'N/A' }} (head) |" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          
+          echo "| Comparison | ${{ needs.compare-unit-benchmarks.result }} |" >> "${GITHUB_STEP_SUMMARY}"
+          
+          if [ "${{ needs.prepare.outputs.is_pr }}" = "true" ]; then
+            echo "| Regression Check | ${{ needs.check-regression.result }} |" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "### Configuration:" >> "${GITHUB_STEP_SUMMARY}"
+          echo "- Benchmark time: \`${{ env.BENCH_TIME }}\`" >> "${GITHUB_STEP_SUMMARY}"
+          echo "- Regression threshold: \`${{ env.REGRESSION_THRESHOLD }}%\`" >> "${GITHUB_STEP_SUMMARY}"
+          echo "- E2E benchmarks enabled: \`${{ env.RUN_E2E }}\`" >> "${GITHUB_STEP_SUMMARY}"

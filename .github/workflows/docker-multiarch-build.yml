@@ -1,0 +1,211 @@
+name: Docker Multi-Arch Build & Publish
+
+on:
+  push:
+    branches:
+      - master
+      - main
+      - release-*
+    tags:
+      - v*
+  pull_request:
+    paths:
+      - "server/build/Dockerfile.multiarch"
+      - "server/build/docker-bake.hcl"
+      - ".github/workflows/docker-multiarch-build.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Docker image tag (e.g., v9.7.0)'
+        required: false
+        default: 'dev'
+      push:
+        description: 'Push to registry'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  REGISTRY: ${{ vars.DOCKER_REGISTRY || 'docker.io' }}
+  IMAGE_NAME: ${{ vars.DOCKER_IMAGE_NAME || 'mattermost/mattermost-team-edition' }}
+  COSIGN_VERSION: 2.2.0
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Prepare Build
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.prepare.outputs.tag }}
+      build_number: ${{ steps.prepare.outputs.build_number }}
+      build_hash: ${{ steps.prepare.outputs.build_hash }}
+      push: ${{ steps.prepare.outputs.push }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Prepare build metadata
+        id: prepare
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [ "${{ github.event_name }}" = "push" ] && [ "${{ startsWith(github.ref, 'refs/tags/') }}" = "true" ]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            TAG="nightly"
+          elif [ "${{ github.event_name }}" = "push" ] && [ "${{ startsWith(github.ref, 'refs/heads/release-') }}" = "true" ]; then
+            BRANCH="${GITHUB_REF#refs/heads/}"
+            TAG="${BRANCH}-nightly"
+          else
+            TAG="pr-${{ github.event.pull_request.number }}"
+          fi
+          
+          BUILD_NUMBER="${TAG}-${GITHUB_RUN_ID}"
+          BUILD_HASH="${GITHUB_SHA::7}"
+          
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            PUSH="${{ inputs.push }}"
+          elif [ "${{ github.event_name }}" = "push" ] && { [ "${{ startsWith(github.ref, 'refs/tags/') }}" = "true" ] || [ "${{ github.ref }}" = "refs/heads/master" ] || [ "${{ startsWith(github.ref, 'refs/heads/release-') }}" = "true" ]; }; then
+            PUSH="true"
+          else
+            PUSH="false"
+          fi
+          
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "build_number=${BUILD_NUMBER}" >> "${GITHUB_OUTPUT}"
+          echo "build_hash=${BUILD_HASH}" >> "${GITHUB_OUTPUT}"
+          echo "push=${PUSH}" >> "${GITHUB_OUTPUT}"
+          
+          echo "Build Tag: ${TAG}"
+          echo "Build Number: ${BUILD_NUMBER}"
+          echo "Build Hash: ${BUILD_HASH}"
+          echo "Push: ${PUSH}"
+
+  build-multiarch:
+    name: Build Multi-Arch Docker Image
+    needs: prepare
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@5927c3495f800fb3a2451fa600754395f9b3373 # v3.0.0
+        with:
+          platforms: arm64,amd64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+        with:
+          driver-opts: network=host
+          platforms: linux/amd64,linux/arm64
+
+      - name: Login to Docker Hub
+        if: needs.prepare.outputs.push == 'true'
+        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Login to GitHub Container Registry
+        if: needs.prepare.outputs.push == 'true'
+        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+        with:
+          cosign-release: v${{ env.COSIGN_VERSION }}
+
+      - name: Build and push (PR mode - amd64 only)
+        if: needs.prepare.outputs.push == 'false'
+        uses: docker/bake-action@99b862e0f5de4339b5e58ab04586da64e915da5 # v5.0.0
+        with:
+          workdir: server/build
+          files: |
+            docker-bake.hcl
+          targets: mattermost-local
+          set: |
+            *.args.BUILD_NUMBER=${{ needs.prepare.outputs.build_number }}
+            *.args.BUILD_HASH=${{ needs.prepare.outputs.build_hash }}
+            *.tags=${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.tag }}
+
+      - name: Build and push (Release mode - multi-arch)
+        if: needs.prepare.outputs.push == 'true'
+        uses: docker/bake-action@99b862e0f5de4339b5e58ab04586da64e915da5 # v5.0.0
+        id: bake
+        with:
+          workdir: server/build
+          files: |
+            docker-bake.hcl
+          targets: mattermost
+          set: |
+            *.args.BUILD_NUMBER=${{ needs.prepare.outputs.build_number }}
+            *.args.BUILD_HASH=${{ needs.prepare.outputs.build_hash }}
+            *.tags=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.tag }}
+            *.tags=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.tag }}-${{ needs.prepare.outputs.build_hash }}
+            *.tags=ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.tag }}
+
+      - name: Sign Docker images
+        if: needs.prepare.outputs.push == 'true'
+        run: |
+          cosign sign --yes \
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.tag }}@${{ steps.bake.outputs.mattermost-digest }}
+
+      - name: Generate build summary
+        run: |
+          echo "### Docker Multi-Arch Build Summary" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| Item | Value |" >> "${GITHUB_STEP_SUMMARY}"
+          echo "|------|-------|" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| Build Tag | \`${{ needs.prepare.outputs.tag }}\` |" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| Build Hash | \`${{ needs.prepare.outputs.build_hash }}\` |" >> "${GITHUB_STEP_SUMMARY}"
+          echo "| Platforms | \`linux/amd64, linux/arm64\` |" >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${{ needs.prepare.outputs.push }}" = "true" ]; then
+            echo "| Pushed to | \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.tag }}\` |" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "| Status | Built locally (not pushed) |" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+  scan-amd64:
+    name: Scan amd64 Image
+    needs: [prepare, build-multiarch]
+    if: needs.prepare.outputs.push == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Login to Docker Hub
+        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@6e7b7d1fd3e4fef0c5fa8cce1229c54b2c9bd0d8 # v0.24.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.tag }}
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+          timeout: '15m'
+
+      - name: Upload Trivy scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@b5523fc232532781288236d4d39865a2396396d # v3.26.4
+        with:
+          sarif_file: 'trivy-results.sarif'
